@@ -30,7 +30,7 @@ scope, not a disassembler), and drops two things that weren't pulling their weig
 
 - **32-bit support** — this build is x86-64 only
 - **`VmtHook` / `VmHook`** — C++-only, dead weight here
-- **Linux support​** — upstream only claimed Windows in​ README.md
+- **Linux support​** — upstream only documented Windows in its README
 
 |                          | stock  | lite   |
 | ------------------------ | ------ | ------ |
