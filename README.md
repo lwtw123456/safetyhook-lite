@@ -26,7 +26,7 @@ That tiny surface still drags in roughly 500 KB of decoder tables and code.
 ## What this repo does
 
 Replaces Zydis with `lite_decoder.hpp`, a ~9 KB table-driven x86-64 length decoder (HDE64  
-scope, not a disassembler), and drops two things that weren't pulling their weight:
+scope, not a disassembler), and drops three things that weren't pulling their weight:
 
 - **32-bit support** — this build is x86-64 only
 - **`VmtHook` / `VmHook`** — C++ only, dead weight here
