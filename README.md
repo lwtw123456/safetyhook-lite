@@ -13,12 +13,12 @@ safetyhook calls exactly two Zydis functions:
 - `ZydisDecoderInit`
 - `ZydisDecoderDecodeInstruction`
 
-and reads only a very small handful of fields off the decoded instruction.
+and reads only a very small handful of fields off the decoded instruction  
 That tiny surface still drags in roughly 500 KB of decoder tables and code.
 
 ## What this repo does
 
-Replaces Zydis with `lite_decoder.hpp`, a minimal decoder (HDE64 scope, not a disassembler)
+Replaces Zydis with `lite_decoder.hpp`, a minimal decoder (HDE64 scope, not a disassembler)  
 drop three things that weren't pulling their weight:
 
 - **32-bit support** — this build is x86-64 only
