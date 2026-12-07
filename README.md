@@ -1,6 +1,6 @@
 # safetyhook-lite
 
-A minimal-dependency fork of [safetyhook](https://github.com/cursey/safetyhook) v0.7.0.
+A minimal-dependency fork of [safetyhook](https://github.com/cursey/safetyhook).
 
 safetyhook is a great hooking library and I've been using it for a long time. The only thing  
 that bugged me is how heavy its Zydis dependency is compared to how little of it is actually  
