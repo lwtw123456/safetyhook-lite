@@ -29,7 +29,7 @@ Replaces Zydis with `lite_decoder.hpp`, a ~9 KB table-driven x86-64 length decod
 scope, not a disassembler), and drops two things that weren't pulling their weight:
 
 - **32-bit support** — this build is x86-64 only
-- **`VmtHook` / `VmHook`** — C++-only, dead weight here
+- **`VmtHook` / `VmHook`** — C++ only, dead weight here
 - **Linux support​** — upstream only documented Windows in its README
 
 |                          | stock  | lite   |
