@@ -13,8 +13,8 @@ safetyhook calls exactly two Zydis functions:
 - `ZydisDecoderInit`
 - `ZydisDecoderDecodeInstruction`
 
-and reads only a very small handful of fields off the decoded instruction  
-That tiny surface still drags in roughly 500 KB of decoder tables and code.
+and reads only a very small handful of fields off the decoded instruction. That tiny surface  
+still drags in roughly 500 KB of decoder tables and code.
 
 ## What this repo does
 
