@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <utility>
+#include <vector>
 #else
 import std.compat;
 #endif
@@ -179,7 +181,18 @@ SystemInfo SAFETYHOOK_API system_info();
 
 using ThreadContext = void*;
 
-void SAFETYHOOK_API trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn);
+/// @brief Runs `run_fn` while holding threads that execute in [from, from + from_size) or [to, to + to_size). A held
+/// thread in `from` is moved to the address `ip_map` gives for its IP.
+/// @note Only threads that execute in the range while `run_fn` runs are held and moved. A thread that is already in
+/// `from` but doesn't run in that window (e.g. it's descheduled) isn't moved, and runs the new bytes when it continues.
+/// Without `run_fn`, nothing is written: only threads in `from` are moved, and `to` isn't changed.
+/// @return An error, without running `run_fn`, if either range can't be made writable (e.g. it was freed).
+std::expected<void, OsError> SAFETYHOOK_API trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn);
+
+/// @brief Forgets the traps for code in [address, address + size), because that memory now holds something else. Their
+/// pages stay trapped, so a fault there that's handled late is still resumed.
+void SAFETYHOOK_API forget_traps(uint8_t* address, size_t size);
 
 /// @brief Will modify the context of a thread's IP to point to a new address if its IP is at the old address.
 /// @param ctx The thread context to modify.
@@ -768,6 +781,10 @@ private:
     Allocation m_trampoline{};
     std::vector<uint8_t> m_original_bytes{};
     uintptr_t m_trampoline_size{};
+    // Where `trap_threads` moves threads: each copied instruction (except the first, where the new jmp starts) to its
+    // copy when enabling, and back when the hook is destroyed. The way back also covers the jumps `e9_hook` adds.
+    std::vector<std::pair<uint8_t*, uint8_t*>> m_ips_to_trampoline{};
+    std::vector<std::pair<uint8_t*, uint8_t*>> m_ips_to_original{};
     std::recursive_mutex m_mutex{};
     bool m_enabled{};
     Type m_type{Type::Unset};
@@ -778,6 +795,7 @@ private:
 
     std::expected<void, Error> ff_hook(const std::shared_ptr<Allocator>& allocator);
 
+    std::expected<void, Error> unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map);
     void destroy();
 };
 } // namespace safetyhook

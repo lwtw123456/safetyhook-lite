@@ -34,6 +34,8 @@ struct Instruction {
     /// @brief True if the instruction contains a relative operand (rel8/rel16/rel32
     /// or a RIP/EIP-relative memory operand).
     bool is_relative;
+    /// @brief True if the instruction has a 0x66 operand-size prefix.
+    bool has_opsize_prefix;
     /// @brief Displacement, if the instruction has one.
     struct {
         /// @brief Physical displacement size in bits (0, 8, 16 or 32).
@@ -565,6 +567,7 @@ inline bool decode(Instruction* ix, const uint8_t* code) {
     ix->opcode = opcode;
     ix->category = static_cast<Category>(cat);
     ix->is_relative = ix->is_relative || rel;
+    ix->has_opsize_prefix = opsize16;
 
     if (rel) {
         ix->branch_type = (imm_size == 1) ? BranchType::Short : BranchType::Near;

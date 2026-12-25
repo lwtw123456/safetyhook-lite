@@ -117,6 +117,9 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
 
             node->start += aligned_size;
 
+            // A trap left for older code here (e.g. a freed trampoline) would move threads running the new code.
+            forget_traps(address, aligned_size);
+
             return Allocation{shared_from_this(), address, size};
         }
     }
@@ -136,6 +139,9 @@ std::expected<Allocation, Allocator::Error> Allocator::internal_allocate_near(
     allocation->freelist = std::make_unique<FreeNode>();
     allocation->freelist->start = *allocation_address + aligned_size;
     allocation->freelist->end = *allocation_address + allocation_size;
+
+    // Same here: the memory can be at an address that held other code before.
+    forget_traps(*allocation_address, aligned_size);
 
     return Allocation{shared_from_this(), *allocation_address, size};
 }
@@ -322,7 +328,10 @@ MidHook create_mid(void* target, MidHookFn destination, MidHook::Flags flags) {
 // Source file: inline_hook.cpp
 //
 
+#include <algorithm>
+#include <cassert>
 #include <iterator>
+#include <optional>
 
 #include "lite_decoder.hpp"
 
@@ -332,6 +341,17 @@ namespace safetyhook {
 #pragma pack(push, 1)
 struct JmpE9 {
     uint8_t opcode{0xE9};
+    uint32_t offset{0};
+};
+
+struct JmpEB {
+    uint8_t opcode{0xEB};
+    int8_t offset{0};
+};
+
+struct Jcc0F8x {
+    uint8_t opcode0{0x0F};
+    uint8_t opcode1{0x80};
     uint32_t offset{0};
 };
 
@@ -404,6 +424,26 @@ static bool decode(lite::Instruction* ix, uint8_t* ip) {
     return lite::decode(ix, ip);
 }
 
+// The size of an instruction once it's copied into the trampoline, where short branches get longer.
+static size_t relocated_length(const lite::Instruction& ix) {
+    if (ix.branch_type != lite::BranchType::Short) {
+        return ix.length;
+    }
+
+    // `jmp rel32`
+    if (ix.category == lite::Category::UncondBranch) {
+        return sizeof(JmpE9);
+    }
+
+    // `jcc rel32`
+    if ((ix.opcode & 0xF0) == 0x70) {
+        return sizeof(Jcc0F8x);
+    }
+
+    // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` keep their rel8 and go through a `jmp rel32`. See `e9_hook`.
+    return ix.length + sizeof(JmpEB) + sizeof(JmpE9);
+}
+
 std::expected<InlineHook, InlineHook::Error> InlineHook::create(void* target, void* destination, Flags flags) {
     return create(Allocator::global(), target, destination, flags);
 }
@@ -441,6 +481,8 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_destination = other.m_destination;
         m_trampoline = std::move(other.m_trampoline);
         m_trampoline_size = other.m_trampoline_size;
+        m_ips_to_trampoline = std::move(other.m_ips_to_trampoline);
+        m_ips_to_original = std::move(other.m_ips_to_original);
         m_original_bytes = std::move(other.m_original_bytes);
         m_enabled = other.m_enabled;
         m_type = other.m_type;
@@ -479,9 +521,12 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 
 std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
-    m_trampoline_size = sizeof(TrampolineEpilogueE9);
+    m_trampoline_size = 0;
+    m_ips_to_trampoline.clear();
+    m_ips_to_original.clear();
 
     std::vector<uint8_t*> desired_addresses{m_target};
+    std::vector<std::pair<uint8_t*, size_t>> relocated_offsets{}; // Original instruction -> offset in the trampoline.
     lite::Instruction ix{};
 
     for (auto ip = m_target; ip < m_target + sizeof(JmpE9); ip += ix.length) {
@@ -489,34 +534,38 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
 
-        m_trampoline_size += ix.length;
+        relocated_offsets.emplace_back(ip, m_trampoline_size);
+        m_trampoline_size += relocated_length(ix);
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
+
+        // `66` truncates a short branch's target to 16 bits (on AMD in 64-bit mode). Widening or moving the branch
+        // would lose that.
+        if (ix.branch_type == lite::BranchType::Short && ix.has_opsize_prefix) {
+            return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+        }
+
+        // x64 copies calls as calls. A copied `call $+5` would push a trampoline address for the code after it to
+        // read, so refuse it. `call [rip + x]` has no immediate and is fine.
+        if (ix.category == lite::Category::Call && ix.is_relative && ix.imm.size == 32 && ix.imm.value == 0) {
+            return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+        }
 
         if (ix.is_relative) {
             if (ix.disp.size == 32) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.disp.value);
+                const auto target_address = ip + ix.length + ix.disp.value;
                 desired_addresses.emplace_back(target_address);
-            } else if (ix.imm.size == 32) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.imm.value);
+            } else if (ix.imm.size == 32 ||
+                       ((ix.category == lite::Category::CondBranch || ix.category == lite::Category::UncondBranch) &&
+                           ix.branch_type == lite::BranchType::Short)) {
+                const auto target_address = ip + ix.length + ix.imm.value;
                 desired_addresses.emplace_back(target_address);
-            } else if (ix.category == lite::Category::CondBranch && ix.branch_type == lite::BranchType::Short) {
-                // LOOP/JRCXZ are short-only, so they can't be widened to a near branch.
-                if (ix.opcode < 0x70 || ix.opcode > 0x7F) {
-                    return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
-                }
-
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.imm.value);
-                desired_addresses.emplace_back(target_address);
-                m_trampoline_size += 4; // near conditional branches are 4 bytes larger.
-            } else if (ix.category == lite::Category::UncondBranch && ix.branch_type == lite::BranchType::Short) {
-                const auto target_address = ip + ix.length + static_cast<int32_t>(ix.imm.value);
-                desired_addresses.emplace_back(target_address);
-                m_trampoline_size += 3; // near unconditional branches are 3 bytes larger.
             } else {
                 return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
             }
         }
     }
+
+    m_trampoline_size += sizeof(TrampolineEpilogueE9);
 
     auto trampoline_allocation = allocator->allocate_near(desired_addresses, m_trampoline_size);
 
@@ -526,11 +575,21 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     m_trampoline = std::move(*trampoline_allocation);
 
-    for (auto ip = m_target, tramp_ip = m_trampoline.data(); ip < m_target + m_original_bytes.size(); ip += ix.length) {
+    auto* tramp_ip = m_trampoline.data();
+
+    for (auto ip = m_target; ip < m_target + m_original_bytes.size(); ip += ix.length) {
         if (!decode(&ix, ip)) {
             m_trampoline.free();
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
+
+        // A thread at the start isn't moved: it waits, then runs the new jmp into the hook. Sending it to the
+        // trampoline would skip the hook whenever the page is patched while the hook is enabled.
+        if (ip != m_target) {
+            m_ips_to_trampoline.emplace_back(ip, tramp_ip);
+        }
+
+        m_ips_to_original.emplace_back(tramp_ip, ip);
 
         if (ix.is_relative && ix.disp.size == 32) {
             std::copy_n(ip, ix.length, tramp_ip);
@@ -538,42 +597,72 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             const auto new_disp = target_address - (tramp_ip + ix.length);
             store(tramp_ip + ix.disp.offset, static_cast<int32_t>(new_disp));
             tramp_ip += ix.length;
-        } else if (ix.is_relative && ix.imm.size == 32) {
-            std::copy_n(ip, ix.length, tramp_ip);
-            const auto target_address = ip + ix.length + ix.imm.value;
-            const auto new_disp = target_address - (tramp_ip + ix.length);
-            store(tramp_ip + ix.imm.offset, static_cast<int32_t>(new_disp));
-            tramp_ip += ix.length;
-        } else if (ix.category == lite::Category::CondBranch && ix.branch_type == lite::BranchType::Short) {
-            const auto target_address = ip + ix.length + ix.imm.value;
-            auto new_disp = target_address - (tramp_ip + 6);
+        } else if (ix.is_relative) {
+            auto original_target = ip + ix.length + ix.imm.value;
+            auto target_address = original_target;
 
-            // Handle the case where the target is now in the trampoline.
+            // A branch to an instruction we copied has to go to the copy.
             if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
-                new_disp = static_cast<ptrdiff_t>(ix.imm.value);
+                auto relocated = std::find_if(relocated_offsets.begin(), relocated_offsets.end(),
+                    [target_address](const auto& offset) { return offset.first == target_address; });
+
+                // The target is in the middle of an instruction.
+                if (relocated == relocated_offsets.end()) {
+                    m_trampoline.free();
+                    return std::unexpected{Error::unsupported_instruction_in_trampoline(ip)};
+                }
+
+                target_address = m_trampoline.data() + relocated->second;
             }
 
-            *tramp_ip = 0x0F;
-            *(tramp_ip + 1) = 0x10 + ix.opcode;
-            store(tramp_ip + 2, static_cast<int32_t>(new_disp));
-            tramp_ip += 6;
-        } else if (ix.category == lite::Category::UncondBranch && ix.branch_type == lite::BranchType::Short) {
-            const auto target_address = ip + ix.length + ix.imm.value;
-            auto new_disp = target_address - (tramp_ip + 5);
+            if (ix.imm.size == 32) {
+                std::copy_n(ip, ix.length, tramp_ip);
+                const auto new_disp = target_address - (tramp_ip + ix.length);
+                store(tramp_ip + ix.imm.offset, static_cast<int32_t>(new_disp));
+                tramp_ip += ix.length;
+            } else if (ix.category == lite::Category::UncondBranch) {
+                store(tramp_ip, make_jmp_e9(tramp_ip, target_address));
+                tramp_ip += sizeof(JmpE9);
+            } else if ((ix.opcode & 0xF0) == 0x70) {
+                // `jcc rel8` (70..7F) -> `jcc rel32` (0F 80..8F). The prefixes that can be left (branch hints, `BND`,
+                // `REX`, `67`) are dropped. None of them changes the target: only the operand size truncates it (`66`
+                // is refused above), and `67` only picks the count register of `LOOP`/`JCXZ`.
+                Jcc0F8x jcc{};
+                jcc.opcode1 |= ix.opcode & 0x0F;
+                jcc.offset = static_cast<uint32_t>(target_address - (tramp_ip + sizeof(jcc)));
+                store(tramp_ip, jcc);
+                tramp_ip += sizeof(jcc);
+            } else {
+                // `LOOP`/`LOOPE`/`LOOPNE`/`JCXZ`/`JECXZ`/`JRCXZ` have no rel32 form. Copy the instruction as is (its
+                // `67` prefix picks the count register) and aim it at a `jmp rel32`:
+                //
+                //     loop taken
+                //     jmp short not_taken
+                // taken:
+                //     jmp target
+                // not_taken:
+                JmpEB jmp_to_not_taken{};
+                jmp_to_not_taken.offset = sizeof(JmpE9);
+                auto jmp_to_target = tramp_ip + ix.length + sizeof(jmp_to_not_taken);
+                std::copy_n(ip, ix.length, tramp_ip);
+                store(tramp_ip + ix.imm.offset, static_cast<int8_t>(sizeof(jmp_to_not_taken)));
+                store(tramp_ip + ix.length, jmp_to_not_taken);
+                store(jmp_to_target, make_jmp_e9(jmp_to_target, target_address));
 
-            // Handle the case where the target is now in the trampoline.
-            if (target_address >= m_target && target_address < m_target + m_original_bytes.size()) {
-                new_disp = static_cast<ptrdiff_t>(ix.imm.value);
+                // A thread on either jump has already run the instruction, so it continues where that sent it.
+                m_ips_to_original.emplace_back(tramp_ip + ix.length, ip + ix.length);
+                m_ips_to_original.emplace_back(jmp_to_target, original_target);
+                tramp_ip = jmp_to_target + sizeof(JmpE9);
             }
-
-            *tramp_ip = 0xE9;
-            store(tramp_ip + 1, static_cast<int32_t>(new_disp));
-            tramp_ip += 5;
         } else {
             std::copy_n(ip, ix.length, tramp_ip);
             tramp_ip += ix.length;
         }
     }
+
+    // The first pass sized the trampoline with `relocated_length`, so the code written here has to end exactly where
+    // the epilogue starts.
+    assert(tramp_ip == m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
 
     auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
         m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
@@ -581,14 +670,17 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     // jmp from trampoline to original.
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
     auto dst = m_target + m_original_bytes.size();
+    m_ips_to_original.emplace_back(src, dst);
 
     if (auto result = emit_jmp_e9(src, dst); !result) {
         return std::unexpected{result.error()};
     }
 
-    // jmp from trampoline to destination.
+    // jmp from trampoline to destination. A thread on it has entered the hook, so it keeps going to the destination
+    // when the hook is disabled, even if the trampoline is released before its fault is handled.
     src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
     dst = m_destination;
+    m_ips_to_original.emplace_back(src, dst);
 
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->destination_address);
 
@@ -604,6 +696,9 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator) {
     m_original_bytes.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueFF);
+    m_ips_to_trampoline.clear();
+    m_ips_to_original.clear();
+    std::vector<size_t> instruction_offsets{};
     lite::Instruction ix{};
 
     for (auto ip = m_target; ip < m_target + sizeof(JmpFF) + sizeof(uintptr_t); ip += ix.length) {
@@ -618,6 +713,7 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
             return std::unexpected{Error::ip_relative_instruction_out_of_range(ip)};
         }
 
+        instruction_offsets.emplace_back(m_original_bytes.size());
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
         m_trampoline_size += ix.length;
     }
@@ -632,6 +728,16 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
 
     std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_trampoline.data());
 
+    // The instructions are copied as is, so they keep their offsets. Like in `e9_hook`, a thread at the start isn't
+    // moved.
+    for (auto offset : instruction_offsets) {
+        if (offset != 0) {
+            m_ips_to_trampoline.emplace_back(m_target + offset, m_trampoline.data() + offset);
+        }
+
+        m_ips_to_original.emplace_back(m_trampoline.data() + offset, m_target + offset);
+    }
+
     const auto trampoline_epilogue =
         reinterpret_cast<TrampolineEpilogueFF*>(m_trampoline.data() + m_trampoline_size - sizeof(TrampolineEpilogueFF));
 
@@ -639,6 +745,7 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
     auto src = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_original);
     auto dst = m_target + m_original_bytes.size();
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->original_address);
+    m_ips_to_original.emplace_back(src, dst);
 
     if (auto result = emit_jmp_ff(src, dst, data); !result) {
         return std::unexpected{result.error()};
@@ -659,7 +766,7 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::optional<Error> error;
 
     // jmp from original to trampoline.
-    trap_threads(m_target, m_trampoline.data(), m_original_bytes.size(), [this, &error] {
+    auto emit_jmp = [this, &error] {
         if (m_type == Type::E9) {
             auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
                 m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
@@ -677,7 +784,13 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
                 error = result.error();
             }
         }
-    });
+    };
+
+    if (auto result = trap_threads(
+            m_target, m_original_bytes.size(), m_trampoline.data(), m_trampoline_size, m_ips_to_trampoline, emit_jmp);
+        !result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     if (error) {
         return std::unexpected{*error};
@@ -695,8 +808,30 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
         return {};
     }
 
-    trap_threads(m_trampoline.data(), m_target, m_original_bytes.size(),
-        [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); });
+    // The trampoline is still valid, so a thread in it can stay there. One at its start would run the hook again if it
+    // was moved to the target and the hook was enabled before it continued.
+    return unhook({});
+}
+
+std::expected<void, InlineHook::Error> InlineHook::unhook(const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map) {
+    std::function<void()> restore{};
+
+    if (m_enabled) {
+        restore = [this] { std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target); };
+    }
+
+    auto result =
+        trap_threads(m_trampoline.data(), m_trampoline_size, m_target, m_original_bytes.size(), ip_map, restore);
+
+    // Other code can free the trampoline while the target is still there. No thread can run in it then, so only the
+    // target is patched. A failed `trap_threads` hasn't changed anything, so it can be called again.
+    if (!result && restore) {
+        result = trap_threads(m_target, m_original_bytes.size(), m_target, m_original_bytes.size(), {}, restore);
+    }
+
+    if (!result) {
+        return std::unexpected{Error::failed_to_unprotect(m_target)};
+    }
 
     m_enabled = false;
 
@@ -704,14 +839,15 @@ std::expected<void, InlineHook::Error> InlineHook::disable() {
 }
 
 void InlineHook::destroy() {
-    [[maybe_unused]] auto disable_result = disable();
-
     std::scoped_lock lock{m_mutex};
 
     if (!m_trampoline) {
         return;
     }
 
+    // The trampoline is about to be freed, so threads in it are moved to the target, even if the hook was disabled
+    // earlier.
+    [[maybe_unused]] auto unhook_result = unhook(m_ips_to_original);
     m_trampoline.free();
 }
 } // namespace safetyhook
@@ -847,11 +983,13 @@ std::expected<void, MidHook::Error> MidHook::disable() {
 // Source file: os.windows.cpp
 //
 
+#include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
-
-
+#include <set>
+#include <vector>
 
 #define NOMINMAX
 #if __has_include(<Windows.h>)
@@ -889,6 +1027,7 @@ std::expected<uint8_t*, OsError> vm_allocate(uint8_t* address, size_t size, VmAc
 }
 
 void vm_free(uint8_t* address) {
+    // MEM_RELEASE frees the whole reservation and requires a size of 0.
     VirtualFree(address, 0, MEM_RELEASE);
 }
 
@@ -1001,20 +1140,37 @@ SystemInfo system_info() {
 }
 
 struct TrapInfo {
-    uint8_t* from_page_start;
-    uint8_t* from_page_end;
     uint8_t* from;
-    uint8_t* to_page_start;
-    uint8_t* to_page_end;
-    uint8_t* to;
-    size_t len;
+    size_t from_size;
+    std::vector<std::pair<uint8_t*, uint8_t*>> ip_map;
 };
 
 class TrapManager final {
 public:
+    using Traps = std::map<uint8_t*, TrapInfo>;
+    using Pages = std::set<uint8_t*>;
+
     static std::mutex mutex;
     static std::unique_ptr<TrapManager> instance;
     static bool is_destructed;
+    // Set once `instance` is created, so `forget_traps` doesn't lock `mutex` before then (e.g. from a static destructor
+    // after `mutex` is destroyed, when no hook was ever enabled).
+    static std::atomic<bool> is_created;
+    // How many `trap_threads` calls have pages protected right now, and how many have finished. A call that finishes
+    // increments `patched` before it decrements `patching`.
+    static std::atomic<int32_t> patching;
+    static std::atomic<uint32_t> patched;
+
+    // The ranges of the `trap_threads` call that's patching. It's set under `mutex` before any page is protected, and a
+    // thread that faults in them waits until that call has restored the protections and replaced the traps, or failed.
+    struct Held {
+        uint8_t* from;
+        size_t from_size;
+        uint8_t* to;
+        size_t to_size;
+    };
+
+    static std::atomic<const Held*> held;
 
     TrapManager() { m_trap_veh = AddVectoredExceptionHandler(1, trap_handler); }
     ~TrapManager() {
@@ -1026,7 +1182,7 @@ public:
 
     TrapInfo* find_trap(uint8_t* address) {
         auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from && address < trap.second.from + trap.second.len;
+            return address >= trap.second.from && address < trap.second.from + trap.second.from_size;
         });
 
         if (search == m_traps.end()) {
@@ -1036,92 +1192,243 @@ public:
         return &search->second;
     }
 
-    TrapInfo* find_trap_page(uint8_t* address) {
-        auto search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.from_page_start && address < trap.second.from_page_end;
-        });
+    // Where the trap at `address` sends a thread whose IP is `ip`, or null if `ip` isn't in that trap's map.
+    uint8_t* map_ip(uint8_t* address, uint8_t* ip) {
+        auto* trap = find_trap(address);
 
-        if (search != m_traps.end()) {
-            return &search->second;
+        if (trap == nullptr) {
+            return nullptr;
         }
 
-        search = std::find_if(m_traps.begin(), m_traps.end(), [address](auto& trap) {
-            return address >= trap.second.to_page_start && address < trap.second.to_page_end;
-        });
+        auto pair =
+            std::find_if(trap->ip_map.begin(), trap->ip_map.end(), [ip](const auto& pair) { return pair.first == ip; });
 
-        if (search != m_traps.end()) {
-            return &search->second;
-        }
-
-        return nullptr;
+        return pair != trap->ip_map.end() ? pair->second : nullptr;
     }
 
-    void add_trap(uint8_t* from, uint8_t* to, size_t len) {
-        TrapInfo info{};
-        info.from_page_start = align_down(from, 0x1000);
-        info.from_page_end = align_up(from + len, 0x1000);
-        info.from = from;
-        info.to_page_start = align_down(to, 0x1000);
-        info.to_page_end = align_up(to + len, 0x1000);
-        info.to = to;
-        info.len = len;
+    bool is_trapped_page(uint8_t* address) const { return m_pages.contains(align_down(address, m_page_size)); }
 
-        m_traps.insert_or_assign(from, std::move(info));
+    static void add_pages(uint8_t* address, size_t size, uint32_t page_size, Pages& pages) {
+        for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
+            pages.insert(page);
+        }
+    }
+
+    // A page stays trapped even after its trap is replaced, so a fault there that's handled late is still resumed.
+    void trap_pages(Pages& pages) { m_pages.merge(pages); }
+
+    // The caller builds `trap` (one trap for `from`) before taking the mutex. The traps this replaces are moved to
+    // `replaced`, so the caller frees them. Only map nodes are moved here, so nothing is allocated or freed under the
+    // mutex.
+    void add_trap(Traps& trap, uint8_t* to, size_t to_size, Traps& replaced) {
+        auto& info = trap.begin()->second;
+
+        // An older trap for the same `from` is replaced even if the overlap checks below miss it (e.g. when `from_size`
+        // is 0), so the new trap can always be added.
+        replaced.insert(m_traps.extract(info.from));
+
+        // Traps are kept, so a fault that's handled after `trap_threads` returns is still moved. An older trap whose
+        // `from` overlaps this trap's `from` describes code that used to be there (this hook before it was disabled),
+        // so it would send threads to the wrong place. An older trap on `to` is only replaced if it moves nothing or
+        // sends threads into `from` (this hook going the other way, which would bounce them back and forth). Any other
+        // trap there belongs to another hook on `to` (e.g. one on this hook's trampoline), and its code is still there.
+        // `forget_traps` drops a freed trampoline's traps when its memory is handed out again.
+        extract_traps(info.from, info.from_size, replaced);
+        extract_traps(to, to_size, replaced, info.from, info.from_size);
+        m_traps.merge(trap);
+    }
+
+    // Moves the traps whose `from` overlaps [address, address + size) to `out`. With `into`, only the ones that move
+    // nothing or send a thread somewhere in [into, into + into_size).
+    void extract_traps(uint8_t* address, size_t size, Traps& out, uint8_t* into = nullptr, size_t into_size = 0) {
+        auto sends_into = [into, into_size](const TrapInfo& trap) {
+            return into == nullptr || trap.ip_map.empty() ||
+                   std::any_of(trap.ip_map.begin(), trap.ip_map.end(),
+                       [&](const auto& pair) { return pair.second >= into && pair.second < into + into_size; });
+        };
+
+        for (auto it = m_traps.begin(); it != m_traps.end();) {
+            if (overlaps(it->second, address, size) && sends_into(it->second)) {
+                out.insert(m_traps.extract(it++));
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    static bool is_held(uint8_t* address) {
+        auto* ranges = held.load();
+
+        return ranges != nullptr && ((address >= ranges->from && address < ranges->from + ranges->from_size) ||
+                                        (address >= ranges->to && address < ranges->to + ranges->to_size));
     }
 
 private:
-    std::map<uint8_t*, TrapInfo> m_traps;
+    Traps m_traps;
+    Pages m_pages;
+    // Read once here, so the trap handler doesn't call `GetSystemInfo`.
+    uint32_t m_page_size{system_info().page_size};
     PVOID m_trap_veh{};
+
+    static bool overlaps(const TrapInfo& trap, uint8_t* address, size_t size) {
+        return trap.from < address + size && address < trap.from + trap.from_size;
+    }
 
     static LONG CALLBACK trap_handler(PEXCEPTION_POINTERS exp) {
         auto exception_code = exp->ExceptionRecord->ExceptionCode;
 
-        if (exception_code != EXCEPTION_ACCESS_VIOLATION) {
+        // Trapped pages only lose execute access, so any other fault is a real one, and resuming it would just fault
+        // again forever.
+        if (exception_code != EXCEPTION_ACCESS_VIOLATION ||
+            exp->ExceptionRecord->ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
-        std::scoped_lock lock{mutex};
         auto* faulting_address = reinterpret_cast<uint8_t*>(exp->ExceptionRecord->ExceptionInformation[1]);
-        auto* trap = instance->find_trap(faulting_address);
-
-        if (trap == nullptr) {
-            if (instance->find_trap_page(faulting_address) != nullptr) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            } else {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-        }
-
+        auto resumable = can_resume(faulting_address);
         auto* ctx = exp->ContextRecord;
 
-        for (size_t i = 0; i < trap->len; i++) {
-            fix_ip(ctx, trap->from + i, trap->to + i);
+        auto* ip = reinterpret_cast<uint8_t*>(ctx->Rip);
+
+        std::unique_lock lock{mutex};
+        auto* destination = instance->map_ip(faulting_address, ip);
+
+        // While a `trap_threads` call has its ranges protected, it isn't known yet if the traps will be replaced. That
+        // goes for where the thread is and for where a trap would send it (e.g. another hook on the same target is
+        // being enabled or destroyed). Moving it by the older traps could be wrong, and resuming it in place could let
+        // it run there after the patch is done without being moved. So it waits without the mutex and looks again. It
+        // doesn't call anything to wait (like `SwitchToThread`), since that could be the function being patched, and
+        // the call would fault and end up here again.
+        while (is_held(faulting_address) || (destination != nullptr && is_held(destination))) {
+            // The call that set `held` needs the mutex to finish, so taking it back after every pause could keep that
+            // call waiting for hundreds of milliseconds. `held` is cleared in the same locked block that increments
+            // `patched`, so wait for `patched` to change first.
+            auto patched_before = patched.load();
+            lock.unlock();
+
+            while (patched.load() == patched_before) {
+                YieldProcessor();
+            }
+
+            lock.lock();
+            destination = instance->map_ip(faulting_address, ip);
         }
 
-        return EXCEPTION_CONTINUE_EXECUTION;
+        // A thread at an instruction in a trap's map goes where the map says, even if the page can't run anymore (e.g.
+        // a trampoline whose memory was released right after it was unhooked).
+        if (destination != nullptr) {
+            // The destination can be hooked by another hook by now (e.g. a destroyed hook's target has another hook's
+            // jmp), and it doesn't fault there if that page isn't being patched. So it goes on to where that hook's
+            // trap sends it, which is the same instruction in that hook's trampoline.
+            if (auto* next = instance->map_ip(destination, destination); next != nullptr) {
+                destination = next;
+            }
+
+            fix_ip(ctx, ip, destination);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        // Any other IP on a trapped page (e.g. the middle of an instruction) stays where it is: the thread faults again
+        // until the protections are restored, then runs whatever is there.
+        return resumable && instance->is_trapped_page(faulting_address) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                        : EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // A fault on a trapped page is expected while it's being patched, or when it's handled late and the page can run
+    // again. Otherwise, the page lost execute access for a real reason (e.g. it was freed and reused), and resuming
+    // would fault forever. This runs without the trap mutex, because `VirtualQuery` can be hooked, and disabling that
+    // hook holds the hook's mutex while it waits for the trap mutex.
+    static bool can_resume(uint8_t* address) {
+        while (true) {
+            auto patched_before = patched.load();
+
+            if (patching.load() != 0 || can_execute(address)) {
+                return true;
+            }
+
+            // A patch that protected the page before the query either still counts in `patching`, or has finished and
+            // changed `patched`. If neither happened, the page really can't run. Otherwise, it's checked again.
+            if (patching.load() == 0 && patched.load() == patched_before) {
+                return false;
+            }
+        }
+    }
+
+    static bool can_execute(uint8_t* address) {
+        MEMORY_BASIC_INFORMATION mbi{};
+
+        if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+            return false;
+        }
+
+        return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) !=
+               0;
     }
 };
 
 std::mutex TrapManager::mutex;
 std::unique_ptr<TrapManager> TrapManager::instance;
 bool TrapManager::is_destructed = false;
+std::atomic<bool> TrapManager::is_created = false;
+std::atomic<int32_t> TrapManager::patching = 0;
+std::atomic<uint32_t> TrapManager::patched = 0;
+std::atomic<const TrapManager::Held*> TrapManager::held = nullptr;
 
 void find_me() {
 }
 
 static std::mutex virtual_protect_mutex;
 
-void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<void()>& run_fn) {
+// Pages and their protections from before they were changed.
+using PageProtects = std::vector<std::pair<uint8_t*, uint32_t>>;
+
+// Adds the pages of [address, address + size) that aren't in `skip`.
+static void add_page_protects(
+    uint8_t* address, size_t size, size_t page_size, const PageProtects& skip, PageProtects& pages) {
+    for (auto* page = align_down(address, page_size); page < address + size; page += page_size) {
+        if (std::none_of(skip.begin(), skip.end(), [page](const auto& pair) { return pair.first == page; })) {
+            pages.emplace_back(page, 0);
+        }
+    }
+}
+
+// Puts back the first `count` pages.
+static void restore_pages(const PageProtects& pages, size_t page_size, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        [[maybe_unused]] auto restored = vm_protect(pages[i].first, page_size, pages[i].second);
+    }
+}
+
+// Changes each page on its own, so each one keeps its own old protection (`VirtualProtect` only returns the first
+// page's for a range). If a page fails, the ones before it are put back.
+static std::expected<void, OsError> protect_pages(PageProtects& pages, size_t page_size, uint32_t protect) {
+    for (size_t i = 0; i < pages.size(); ++i) {
+        auto old_protect = vm_protect(pages[i].first, page_size, protect);
+
+        if (!old_protect) {
+            restore_pages(pages, page_size, i);
+            return std::unexpected{old_protect.error()};
+        }
+
+        pages[i].second = *old_protect;
+    }
+
+    return {};
+}
+
+std::expected<void, OsError> trap_threads(uint8_t* from, size_t from_size, uint8_t* to, size_t to_size,
+    const std::vector<std::pair<uint8_t*, uint8_t*>>& ip_map, const std::function<void()>& run_fn) {
     MEMORY_BASIC_INFORMATION find_me_mbi{};
     MEMORY_BASIC_INFORMATION from_mbi{};
     MEMORY_BASIC_INFORMATION to_mbi{};
 
     VirtualQuery(reinterpret_cast<void*>(find_me), &find_me_mbi, sizeof(find_me_mbi));
-    VirtualQuery(from, &from_mbi, sizeof(from_mbi));
-    VirtualQuery(to, &to_mbi, sizeof(to_mbi));
 
-    if (to_mbi.State != MEM_COMMIT) {
-        return;
+    // Either range can be freed (e.g. a module that was unloaded), and then `run_fn` can't write to it. It's checked
+    // before the trap is added, so nothing changes if it fails.
+    if (VirtualQuery(from, &from_mbi, sizeof(from_mbi)) == 0 || VirtualQuery(to, &to_mbi, sizeof(to_mbi)) == 0 ||
+        from_mbi.State != MEM_COMMIT || to_mbi.State != MEM_COMMIT) {
+        return std::unexpected{OsError::FAILED_TO_QUERY};
     }
 
     auto new_protect = PAGE_READWRITE;
@@ -1130,41 +1437,138 @@ void trap_threads(uint8_t* from, uint8_t* to, size_t len, const std::function<vo
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
+    // `VirtualProtect` is called while the pages are protected, so the pages it's on have to stay executable. When it's
+    // the hooked function, it's in `from` while hooking and in `to` while unhooking.
     auto si = system_info();
-    auto* from_page_start = align_down(from, si.page_size);
-    auto* from_page_end = align_up(from + len, si.page_size);
     auto* vp_start = reinterpret_cast<uint8_t*>(&VirtualProtect);
     auto* vp_end = vp_start + 0x20;
+    auto overlaps_vp = [&](uint8_t* address, size_t size) {
+        return align_down(address, si.page_size) < vp_end && vp_start < align_up(address + size, si.page_size);
+    };
 
-    if (!(from_page_end < vp_start || vp_end < from_page_start)) {
+    if (overlaps_vp(from, from_size) || overlaps_vp(to, to_size)) {
         new_protect = PAGE_EXECUTE_READWRITE;
     }
 
-    if (!TrapManager::is_destructed) {
+    // The trap and its pages are built before the locks, and the traps it replaces are freed after them, so keeping
+    // track of traps doesn't allocate or free while they're held (only creating `TrapManager` the first time does).
+    TrapManager::Traps trap{};
+    trap.emplace(from, TrapInfo{from, from_size, ip_map});
+    TrapManager::Pages pages{};
+    TrapManager::add_pages(from, from_size, si.page_size, pages);
+
+    // Without `run_fn`, nothing is written: threads are only moved out of `from` (e.g. destroying a hook that's already
+    // disabled). The code in `to` doesn't change then, so it isn't protected, threads in it aren't held, and the traps
+    // for it are kept.
+    auto writes = static_cast<bool>(run_fn);
+
+    if (writes) {
+        TrapManager::add_pages(to, to_size, si.page_size, pages);
+    }
+
+    // A page in both ranges is only changed once, with `to`, so it gets its protection from before either range.
+    PageProtects to_pages{};
+    PageProtects from_pages{};
+
+    if (writes) {
+        add_page_protects(to, to_size, si.page_size, {}, to_pages);
+    }
+
+    add_page_protects(from, from_size, si.page_size, to_pages, from_pages);
+    TrapManager::Traps replaced{};
+    TrapManager::Held held{from, from_size, to, writes ? to_size : 0};
+
+    // Make sure we aren't working on a different address in the same memory page on a different thread. It's held from
+    // adding the trap until the patch is done or undone, so another call can't replace this call's trap in between.
+    std::scoped_lock vp_lock{virtual_protect_mutex};
+    auto trapping = !TrapManager::is_destructed;
+
+    if (!trapping) {
+        // The trap handler is gone (e.g. a module is unloading and its hooks are destroyed after safetyhook's statics),
+        // so a thread that faults here would crash. Keep the pages executable instead, like on Linux.
+        new_protect = PAGE_EXECUTE_READWRITE;
+    } else {
         std::scoped_lock lock{TrapManager::mutex};
 
         if (TrapManager::instance == nullptr) {
             TrapManager::instance = std::make_unique<TrapManager>();
+            TrapManager::is_created = true;
         }
 
-        TrapManager::instance->add_trap(from, to, len);
+        // Temporary, until nothing called while pages are protected can be hooked. While safetyhook has
+        // `VirtualProtect` hooked, `VirtualProtect` runs that hook's trampoline (and a `MidHook`'s stub), which can
+        // share a page with `from`, and protecting it would make the next call fault on this thread forever. Nothing is
+        // written without `run_fn`, so it's skipped then, like before threads were moved out of a destroyed hook's
+        // trampoline.
+        if (!writes && TrapManager::instance->find_trap(vp_start) != nullptr) {
+            return {};
+        }
+
+        TrapManager::instance->trap_pages(pages);
+        ++TrapManager::patching;
+
+        // From here until `stop_patching`, threads that fault in either range wait in the trap handler. It's set before
+        // any page is protected, since a page in both ranges is protected with `to`, and a thread that faults in `from`
+        // there would be resumed in place. It's set under the mutex, so a handler that's already deciding where a
+        // thread goes finishes before anything is patched.
+        TrapManager::held = &held;
     }
 
-    // Make sure we aren't working on a different address in the same memory page on a different thread.
-    std::scoped_lock vp_lock{virtual_protect_mutex};
+    // Call this once the protections are restored. Nothing can be locked while pages are protected, since the lock's
+    // code can be on one of them (e.g. `_Mtx_lock` in msvcp140.dll), and this thread would fault on it forever. The
+    // older traps still describe the code until the patch is done, and a thread the new trap moved couldn't be moved
+    // back if the patch fails, so the new trap only replaces them here, once the patch has succeeded.
+    auto stop_patching = [&](bool succeeded) {
+        if (trapping) {
+            std::scoped_lock lock{TrapManager::mutex};
 
-    DWORD from_protect;
-    DWORD to_protect;
+            if (succeeded) {
+                TrapManager::instance->add_trap(trap, writes ? to : nullptr, writes ? to_size : 0, replaced);
+            }
 
-    VirtualProtect(from, len, new_protect, &from_protect);
-    VirtualProtect(to, len, new_protect, &to_protect);
+            TrapManager::held = nullptr;
+            ++TrapManager::patched;
+            --TrapManager::patching;
+        }
+    };
 
-    if (run_fn) {
+    // Protect `to` first (if it's written): a thread trapped in `from` is moved there, and has to wait until `run_fn`
+    // is done with it.
+    if (auto protected_to = protect_pages(to_pages, si.page_size, new_protect); !protected_to) {
+        stop_patching(false);
+        return std::unexpected{protected_to.error()};
+    }
+
+    if (auto protected_from = protect_pages(from_pages, si.page_size, new_protect); !protected_from) {
+        restore_pages(to_pages, si.page_size, to_pages.size());
+        stop_patching(false);
+        return std::unexpected{protected_from.error()};
+    }
+
+    if (writes) {
         run_fn();
     }
 
-    VirtualProtect(to, len, to_protect, &to_protect);
-    VirtualProtect(from, len, from_protect, &from_protect);
+    restore_pages(from_pages, si.page_size, from_pages.size());
+    restore_pages(to_pages, si.page_size, to_pages.size());
+    stop_patching(true);
+
+    return {};
+}
+
+void forget_traps(uint8_t* address, size_t size) {
+    // Without a `TrapManager` there are no traps. Once it's destroyed, its mutex can be destroyed too.
+    if (!TrapManager::is_created || TrapManager::is_destructed) {
+        return;
+    }
+
+    // Declared before the lock, so the traps it takes are freed after it's released.
+    TrapManager::Traps forgotten{};
+    std::scoped_lock lock{TrapManager::mutex};
+
+    if (TrapManager::instance != nullptr) {
+        TrapManager::instance->extract_traps(address, size, forgotten);
+    }
 }
 
 void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {
@@ -1180,7 +1584,6 @@ void fix_ip(ThreadContext thread_ctx, uint8_t* old_ip, uint8_t* new_ip) {
 }
 
 } // namespace safetyhook
-
 
 //
 // Source file: utility.cpp
